@@ -15,6 +15,22 @@ const GROUP_CACHE_TTL_MS = Number(process.env.GROUP_CACHE_TTL_MS || 10 * 60_000)
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 60_000);
 const RATE_LIMIT_ENABLED = process.env.RATE_LIMIT_ENABLED !== "false";
 
+// 1.34.8 espera a que WhatsApp Web registre el socket. El default de la
+// librería (30 s) es corto en VPS lentos, así que lo subimos y nos aseguramos
+// de que nuestro timeout externo sea mayor para dejar que el error real salga.
+const AUTH_TIMEOUT_MS = Number(process.env.AUTH_TIMEOUT_MS || 90_000);
+const INIT_TIMEOUT_MS = Math.max(
+  Number(process.env.INIT_TIMEOUT_MS || 120_000),
+  AUTH_TIMEOUT_MS + 30_000,
+);
+
+function parseUserAgent(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return undefined;
+  if (raw === "false") return false;
+  return raw;
+}
+
 function parseTrustProxy(value) {
   if (value === undefined || value === "" || value === "false") return false;
   if (value === "true") return true;
@@ -28,7 +44,9 @@ const wa = new WhatsAppService({
   minReconnectDelayMs: Number(process.env.RECONNECT_MIN_DELAY_MS || 5_000),
   maxReconnectDelayMs: Number(process.env.RECONNECT_MAX_DELAY_MS || 60_000),
   maxReconnectAttempts: Number(process.env.MAX_RECONNECT_ATTEMPTS || 20),
-  initTimeoutMs: Number(process.env.INIT_TIMEOUT_MS || 120_000),
+  initTimeoutMs: INIT_TIMEOUT_MS,
+  authTimeoutMs: AUTH_TIMEOUT_MS,
+  userAgent: parseUserAgent(process.env.USER_AGENT),
   qrMaxAgeMs: Number(process.env.QR_MAX_AGE_MS || 10 * 60_000),
 });
 
@@ -108,16 +126,46 @@ const limiters = [generalLimiter, sendLimiter, restartLimiter];
 
 app.use(generalLimiter.middleware);
 
-const apiKeyMiddleware = (req, res, next) => {
-  const provided = String(req.headers["x-api-key"] ?? "");
+function isValidApiKey(provided) {
   const expected = String(process.env.API_KEY ?? "");
+  const value = String(provided ?? "");
 
-  const valid =
+  return (
     expected.length > 0 &&
-    provided.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+    value.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(value), Buffer.from(expected))
+  );
+}
 
-  if (!valid) {
+const apiKeyMiddleware = (req, res, next) => {
+  if (!isValidApiKey(req.headers["x-api-key"])) {
+    return res.status(401).json({ success: false, message: "Unauthorized" });
+  }
+  next();
+};
+
+/**
+ * Para /qr aceptamos el header, Basic auth (usuario libre, password = API_KEY)
+ * o ?key= porque el navegador no puede mandar headers al abrir la página.
+ * El QR permite vincular un dispositivo: tratalo como secreto.
+ */
+function qrApiKey(req) {
+  const headerKey = req.headers["x-api-key"];
+  if (headerKey) return headerKey;
+
+  const authorization = String(req.headers.authorization ?? "");
+  if (authorization.startsWith("Basic ")) {
+    const decoded = Buffer.from(authorization.slice(6), "base64").toString("utf8");
+    const separator = decoded.indexOf(":");
+    if (separator >= 0) return decoded.slice(separator + 1);
+  }
+
+  return typeof req.query.key === "string" ? req.query.key : "";
+}
+
+const qrAuthMiddleware = (req, res, next) => {
+  if (!isValidApiKey(qrApiKey(req))) {
+    res.setHeader("WWW-Authenticate", 'Basic realm="WhatsApp QR"');
     return res.status(401).json({ success: false, message: "Unauthorized" });
   }
   next();
@@ -136,6 +184,76 @@ app.get("/health", (req, res) => {
 /** Estado detallado del servicio (requiere API key). */
 app.get("/status", apiKeyMiddleware, (req, res) => {
   res.json({ success: true, whatsapp: wa.status() });
+});
+
+function renderQrPage(qr, status) {
+  const refreshSeconds = qr ? 5 : 3;
+  let content;
+
+  if (qr) {
+    content = `<img src="${qr.dataUrl}" width="280" height="280" alt="QR de WhatsApp"
+         style="image-rendering: pixelated; border-radius: 12px; background: #fff; padding: 12px;" />
+       <p class="muted">Capturado hace ${qr.ageSeconds} s. Se actualiza cada ${refreshSeconds} s.</p>`;
+  } else if (status?.isReady) {
+    content = `<p>✅ WhatsApp ya está conectado. No hace falta vincular nada.</p>`;
+  } else {
+    content = `<p>Esperando a que WhatsApp Web genere el QR…</p>`;
+  }
+
+  return `<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="${refreshSeconds}">
+<title>Vincular WhatsApp</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0b141a; color: #e9edef; display: flex; min-height: 100vh; margin: 0; align-items: center; justify-content: center; }
+  main { text-align: center; padding: 24px; }
+  img { display: block; margin: 16px auto; }
+  .muted { color: #8696a0; font-size: 14px; }
+  ol { text-align: left; max-width: 360px; margin: 16px auto; color: #d1d7db; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Vincular WhatsApp</h1>
+  ${content}
+  <ol>
+    <li>Abrí WhatsApp en el teléfono.</li>
+    <li>Dispositivos vinculados → Vincular un dispositivo.</li>
+    <li>Escaneá este código.</li>
+  </ol>
+  <p class="muted">La página se refresca automáticamente. No compartas este código.</p>
+</main>
+</body>
+</html>`;
+}
+
+/**
+ * Página para escanear el QR cuando la librería no emite el evento `qr`
+ * (WhatsApp Web redirige a /login/ desde nov-2026).
+ */
+app.get("/qr", qrAuthMiddleware, async (req, res) => {
+  const qr = await wa.refreshQr();
+  res.setHeader("Cache-Control", "no-store");
+  res.type("html").send(renderQrPage(qr, wa.status()));
+});
+
+/** El QR como PNG, para scripts o para incrustar en otro lado. */
+app.get("/qr.png", qrAuthMiddleware, async (req, res) => {
+  const qr = await wa.refreshQr();
+
+  if (!qr) {
+    return res.status(404).json({
+      success: false,
+      message: "No hay QR disponible (WhatsApp conectado, apagado o todavía cargando).",
+    });
+  }
+
+  const base64 = qr.dataUrl.split(",")[1] ?? "";
+  res.setHeader("Cache-Control", "no-store");
+  res.type("png").send(Buffer.from(base64, "base64"));
 });
 
 /** Fuerza un reinicio del cliente de WhatsApp (requiere API key). */

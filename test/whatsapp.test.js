@@ -30,6 +30,16 @@ class FakeClient extends EventEmitter {
     super();
     this.behavior = behavior;
     this.pupBrowser = new FakeBrowser();
+    this.pupPage =
+      behavior.pageInfo || behavior.qrDataUrl
+        ? {
+            evaluate: async (fn) => {
+              const source = typeof fn === "function" ? fn.toString() : String(fn);
+              if (source.includes("toDataURL")) return behavior.qrDataUrl ?? null;
+              return behavior.pageInfo ?? null;
+            },
+          }
+        : null;
     this.info = null;
     this.destroyed = false;
   }
@@ -97,6 +107,7 @@ function createService(t, behavior = {}, overrides = {}) {
     stateTimeoutMs: 100,
     destroyTimeoutMs: 200,
     maxHealthFailures: 3,
+    qrCaptureIntervalMs: 20,
     ...overrides,
   });
 
@@ -254,5 +265,75 @@ describe("WhatsAppService", () => {
       alerts.some((alert) => alert.key === "profile_locked"),
       "debe avisar que hay otra instancia",
     );
+  });
+
+  it("deja diagnóstico de la página cuando falla la inicialización", async (t) => {
+    const { service } = createService(
+      t,
+      {
+        init: "reject",
+        initMessage: "Waiting failed: 30000ms exceeded",
+        pageInfo: {
+          url: "https://web.whatsapp.com/",
+          title: "WhatsApp",
+          socket: "NO_MODULE",
+          text: "Update your browser to use WhatsApp Web",
+          buttons: ["Download"],
+        },
+      },
+      { maxReconnectAttempts: 1 },
+    );
+
+    const logs = [];
+    const alerts = [];
+    service.on("log", (message) => logs.push(message));
+    service.on("alert", (alert) => alerts.push(alert));
+
+    await service.start();
+
+    assert.ok(
+      logs.some((message) => message.includes("Diagnóstico de WhatsApp Web")),
+      "debe registrar el estado de la página",
+    );
+    assert.ok(
+      logs.some((message) => message.includes("socket=NO_MODULE")),
+      "debe registrar el estado del socket",
+    );
+    assert.ok(
+      alerts.some((alert) => alert.key === "browser_unsupported"),
+      "debe avisar que el navegador no es compatible",
+    );
+  });
+
+  it("pasa authTimeoutMs y userAgent al cliente", async (t) => {
+    const service = new WhatsAppService({
+      authTimeoutMs: 123_456,
+      userAgent: "Mozilla/5.0 Test",
+    });
+    t.after(() => service.stop());
+
+    const client = service.createClient();
+    assert.equal(client.options.authTimeoutMs, 123_456);
+    assert.equal(client.options.userAgent, "Mozilla/5.0 Test");
+  });
+
+  it("captura el QR de la página si la librería no emite el evento", async (t) => {
+    const qrDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+    const { service } = createService(
+      t,
+      { init: "hang", qrDataUrl },
+      { initTimeoutMs: 5_000, qrCaptureIntervalMs: 20 },
+    );
+
+    void service.start();
+
+    assert.ok(
+      await waitFor(() => service.getQrImage()?.dataUrl === qrDataUrl),
+      "debe capturar el canvas del QR",
+    );
+    assert.equal(service.status().qrAvailable, true);
+
+    const refreshed = await service.refreshQr();
+    assert.equal(refreshed.dataUrl, qrDataUrl);
   });
 });

@@ -8,6 +8,8 @@ API HTTP chica para enviar mensajes de WhatsApp usando [`whatsapp-web.js`](https
 | ------ | -------------------- | ------------------ | ------------------------------------------------ |
 | GET    | `/health`            | No                 | Health-check simple (`200` conectado / `503` no) |
 | GET    | `/status`            | Sí                 | Estado detallado del cliente y la reconexión     |
+| GET    | `/qr`                | Sí (header/Basic/`?key=`) | Página para escanear el QR de vinculación |
+| GET    | `/qr.png`            | Sí (header/Basic/`?key=`) | El QR actual como imagen PNG              |
 | POST   | `/restart`           | Sí                 | Fuerza el reinicio del cliente de WhatsApp       |
 | POST   | `/send`              | Sí                 | `{ "number": "595981123456", "text": "..." }`    |
 | POST   | `/send/grupo-noti`   | Sí                 | `{ "name": "noti", "text": "..." }`              |
@@ -139,6 +141,9 @@ Variables principales:
 | `MAX_RECONNECT_ATTEMPTS`  | `20`      | Intentos antes de reiniciar el proceso (`0` = ∞) |
 | `RECONNECT_MIN_DELAY_MS`  | `5000`    | Primer delay de reconexión                      |
 | `RECONNECT_MAX_DELAY_MS`  | `60000`   | Delay máximo                                    |
+| `AUTH_TIMEOUT_MS`         | `90000`   | Espera a que WhatsApp Web registre el socket    |
+| `INIT_TIMEOUT_MS`         | `120000`  | Timeout externo de `initialize()`               |
+| `USER_AGENT`              | —         | Override del UA (vacío = default de la librería) |
 | `SEND_WAIT_MS`            | `10000`   | Espera máxima por reconexión al enviar          |
 | `GROUP_CACHE_TTL_MS`      | `600000`  | Caché del id de grupo por nombre                |
 | `LOG_FILE`                | —         | Archivo de log (vacío = solo consola)           |
@@ -198,18 +203,23 @@ sudo adduser --disabled-password --gecos "" wa
 sudo usermod -aG sudo wa
 su - wa
 
-# Node 22 LTS + pnpm
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+# Node 24 LTS + pnpm + pm2
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt-get install -y nodejs nginx
 sudo npm install -g pm2 pnpm
 
 git clone <tu-repo> wa-micredito && cd wa-micredito
 pnpm install
-sudo npx puppeteer browsers install chrome --install-deps
+sudo npx puppeteer@24.38.0 browsers install chrome --install-deps
 ```
 
 > `--install-deps` instala las librerías de sistema que Chrome necesita en
-> Linux. Se ejecuta una sola vez.
+> Linux (requiere root). Se ejecuta una sola vez.
+>
+> pnpm 10 no ejecuta el `postinstall` de Puppeteer, así que el comando de
+> arriba es obligatorio en un VPS limpio. La copia de Chrome que queda en
+> `/root/.cache/puppeteer` se puede borrar después (`sudo rm -rf
+> /root/.cache/puppeteer`); lo que importa son las librerías de sistema.
 
 ### 2. Configurar `.env`
 
@@ -299,6 +309,94 @@ export async function enviarWhatsApp(number, text, intentos = 3) {
 }
 ```
 
+## Solución de problemas
+
+### `error while loading shared libraries: libnspr4.so`
+
+Faltan las librerías de sistema de Chrome. En Debian/Ubuntu:
+
+```bash
+CHROME_DIR=~/.cache/puppeteer/chrome/linux-*/chrome-linux64
+sudo apt-get update
+sudo xargs -a $CHROME_DIR/deb.deps apt-get install -y
+```
+
+Verificá con `ldd $CHROME_DIR/chrome | grep "not found"` (no debe imprimir nada).
+
+### `Cannot read properties of null (reading 'Socket')`
+
+Era un bug de `whatsapp-web.js` 1.34.7 leyendo `WAWebSocketModel` antes de que
+WhatsApp Web lo registrara. Está corregido en **1.34.8** (la versión actual de
+`package.json`). Si ves este error, verificá con `pnpm list whatsapp-web.js` y
+reinstalá.
+
+### `Waiting failed: 30000ms exceeded`
+
+Puede tener dos causas distintas.
+
+**1. VPS lento.** 1.34.8 espera a que WhatsApp Web registre el socket y se rinde
+al `AUTH_TIMEOUT_MS` (30 s por defecto en la librería). Subilo:
+
+```env
+AUTH_TIMEOUT_MS=180000
+```
+
+y reiniciá con `pm2 restart wa`. Nuestro `INIT_TIMEOUT_MS` se ajusta solo para
+quedar siempre por encima.
+
+**2. Regresión de WhatsApp Web (nov-2026).** Las sesiones **deslogueadas** se
+redirigen a `https://web.whatsapp.com/login/`, donde ya no existe
+`WAWebSocketModel`. La librería (1.34.7, 1.34.8 y `main`) espera ese módulo,
+nunca emite el evento `qr` y a los 30 s falla. El diagnóstico lo muestra así:
+
+```
+Diagnóstico de WhatsApp Web: url=https://web.whatsapp.com/login/ ... socket=NO_MODULE ...
+```
+
+Las sesiones **ya vinculadas siguen funcionando**. Para vincular una nueva, la
+app captura el QR directo del canvas de la página y lo sirve en:
+
+- `https://TU_DOMINIO/qr` → página que se refresca cada 5 s
+- `https://TU_DOMINIO/qr.png` → la imagen
+
+Autenticación: header `x-api-key`, `?key=...`, o Basic auth (usuario libre,
+password = `API_KEY`). Por ejemplo, abrí `https://dev.wa.blupy.com.py/qr`,
+usuario `wa` y password la API key.
+
+Después: WhatsApp → Dispositivos vinculados → Vincular un dispositivo → escaneá.
+El QR rota cada ~20–60 s pero la página se actualiza sola. Para el primer pareo
+podés subir `AUTH_TIMEOUT_MS=300000` y así tener más margen.
+
+Es un workaround hasta que se mergee el fix upstream
+([whatsapp-web.js#201988](https://github.com/wwebjs/whatsapp-web.js/issues/201988),
+[PR #201990](https://github.com/wwebjs/whatsapp-web.js/pull/201990)).
+
+### Diagnóstico de la página
+
+Cuando falla `initialize()`, el log imprime:
+
+```
+Diagnóstico de WhatsApp Web: url=... title="..." socket=... texto="..." botones=[...]
+```
+
+- `socket=NO_MODULE` + `/login/` → regresión de arriba; usá `/qr`.
+- `socket=NO_MODULE` + texto de *"Update your browser"* → configurá `USER_AGENT`
+  con un Chrome actual (o `USER_AGENT=false` para usar el real).
+- `socket=UNLAUNCHED`/`OPENING` para siempre → revisá red saliente, firewall y
+  que la IP del VPS no esté bloqueada por WhatsApp.
+- Texto con el QR → la página está bien: el problema era la sesión.
+
+Para probar con un perfil limpio sin tocar el actual:
+
+```bash
+pm2 stop wa
+cd /var/www/html/whatsapp
+SESSION_PATH=./session-test PORT=3007 MAX_RECONNECT_ATTEMPTS=0 node index.js
+```
+
+Si aparece el QR, renombrá la sesión vieja (`mv session session.bak`) y escaneá
+de nuevo.
+
 ## Pruebas
 
 ```bash
@@ -308,14 +406,16 @@ npm test
 ```
 
 Los tests cubren el ciclo de vida del cliente con un cliente falso (conexión,
-desconexión, watchdog, timeouts, intentos agotados, errores de envío y locks
-huérfanos de Chrome), rate limiting y los avisos (webhook, throttle y cola de
-WhatsApp). No necesitan Chrome ni una cuenta real.
+desconexión, watchdog, timeouts, intentos agotados, errores de envío, locks
+huérfanos de Chrome y captura del QR), rate limiting y los avisos (webhook,
+throttle y cola de WhatsApp). No necesitan Chrome ni una cuenta real.
 
 ## Notas
 
 - Solo puede haber **un proceso** usando la misma sesión: pm2 está configurado
   con `instances: 1`. Dos instancias pelean por la sesión y se desconectan.
+- `GET /qr` permite vincular un dispositivo: tratalo como un secreto. No lo
+  publiques ni lo dejes accesible sin la API key.
 - `services/groq.js` y `services/cerebras.js` no se usan desde la API, quedaron
   como utilidades.
 - `API_KEY` ahora falla cerrado: si la variable no está definida, toda petición

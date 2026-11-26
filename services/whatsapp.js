@@ -68,10 +68,13 @@ export class WhatsAppService extends EventEmitter {
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 60_000;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 20;
     this.initTimeoutMs = options.initTimeoutMs ?? 120_000;
+    this.authTimeoutMs = options.authTimeoutMs ?? 90_000;
+    this.userAgent = options.userAgent;
     this.stateTimeoutMs = options.stateTimeoutMs ?? 15_000;
     this.destroyTimeoutMs = options.destroyTimeoutMs ?? 20_000;
     this.maxHealthFailures = options.maxHealthFailures ?? 3;
     this.qrMaxAgeMs = options.qrMaxAgeMs ?? 10 * 60_000;
+    this.qrCaptureIntervalMs = options.qrCaptureIntervalMs ?? 5_000;
     this.createClient =
       options.clientFactory ?? (() => new Client(this.#clientOptions()));
 
@@ -87,6 +90,11 @@ export class WhatsAppService extends EventEmitter {
 
     this.reconnectTimer = null;
     this.watchdogTimer = null;
+    this.qrCaptureTimer = null;
+    this.qrCaptureInFlight = false;
+    this.qrImage = null;
+    this.qrCapturedAt = null;
+    this.lastQrLogAt = 0;
     this.connecting = false;
     this.restartInProgress = false;
     this.stopping = false;
@@ -102,6 +110,7 @@ export class WhatsAppService extends EventEmitter {
     this.startedAt = Date.now();
     this.stopping = false;
     this.#startWatchdog();
+    this.#startQrCapture();
     await this.#connect();
   }
 
@@ -177,11 +186,35 @@ export class WhatsAppService extends EventEmitter {
     return false;
   }
 
+  /**
+   * WhatsApp Web muestra el QR en el canvas de `/login/` pero la librería no
+   * siempre emite el evento `qr` (regresión de WhatsApp Web de nov-2026).
+   * Este método devuelve la última imagen capturada de esa pantalla.
+   */
+  getQrImage() {
+    if (!this.qrImage || !this.qrCapturedAt) return null;
+    return {
+      dataUrl: this.qrImage,
+      capturedAt: this.qrCapturedAt,
+      ageSeconds: Math.round((Date.now() - this.qrCapturedAt) / 1000),
+    };
+  }
+
+  /** Fuerza una captura nueva del QR (útil para el endpoint /qr). */
+  async refreshQr() {
+    await this.#capturePageQr();
+    return this.getQrImage();
+  }
+
   status() {
     return {
       state: this.state,
       isReady: this.isReady,
       browserConnected: this.#isBrowserConnected(),
+      qrAvailable: Boolean(this.qrImage),
+      qrCapturedAt: this.qrCapturedAt
+        ? new Date(this.qrCapturedAt).toISOString()
+        : null,
       stateSince: this.stateSince ? new Date(this.stateSince).toISOString() : null,
       startedAt: this.startedAt ? new Date(this.startedAt).toISOString() : null,
       readyAt: this.readyAt ? new Date(this.readyAt).toISOString() : null,
@@ -204,6 +237,12 @@ export class WhatsAppService extends EventEmitter {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
+    if (this.qrCaptureTimer) {
+      clearInterval(this.qrCaptureTimer);
+      this.qrCaptureTimer = null;
+    }
+    this.qrImage = null;
+    this.qrCapturedAt = null;
     this.#resolveReadyWaiters(false);
     await this.#destroyClient();
     this.#setState(WA_STATE.STOPPED);
@@ -214,8 +253,11 @@ export class WhatsAppService extends EventEmitter {
   }
 
   #clientOptions() {
-    return {
+    const clientOptions = {
       authStrategy: new LocalAuth({ dataPath: this.sessionPath }),
+      // 1.34.8 espera a que WhatsApp Web registre el socket; en VPS lentos
+      // el default de 30 s no alcanza.
+      authTimeoutMs: this.authTimeoutMs,
       puppeteer: {
         headless: true,
         args: [
@@ -225,6 +267,12 @@ export class WhatsAppService extends EventEmitter {
         ],
       },
     };
+
+    if (this.userAgent !== undefined) {
+      clientOptions.userAgent = this.userAgent;
+    }
+
+    return clientOptions;
   }
 
   async #connect() {
@@ -244,6 +292,8 @@ export class WhatsAppService extends EventEmitter {
 
     const client = this.#createClient();
     this.client = client;
+    this.qrImage = null;
+    this.qrCapturedAt = null;
     this.#attachHandlers(client);
 
     try {
@@ -257,6 +307,9 @@ export class WhatsAppService extends EventEmitter {
         this.initTimeoutMs,
         "client.initialize()",
       );
+
+      if (this.stopping) return;
+
       this.#hookBrowser(client);
       this.emit("log", "WhatsApp inicializado, esperando sesión…", "info");
     } catch (error) {
@@ -264,6 +317,8 @@ export class WhatsAppService extends EventEmitter {
       this.lastError = message;
       this.consecutiveFailures += 1;
       this.emit("log", `Falló la inicialización de WhatsApp: ${message}`, "error");
+
+      if (!this.stopping) await this.#logPageDiagnostics(client);
 
       await this.#destroyClient();
 
@@ -274,6 +329,79 @@ export class WhatsAppService extends EventEmitter {
       }
     } finally {
       this.connecting = false;
+    }
+  }
+
+  /**
+   * Cuando WhatsApp Web carga pero no llega a conectar, deja en el log qué
+   * está mostrando la página y en qué estado quedó el socket. Sirve para
+   * distinguir entre timeout lento, navegador no soportado, red o sesión.
+   */
+  async #logPageDiagnostics(client) {
+    if (!client?.pupPage) return;
+
+    try {
+      const info = await withTimeout(
+        client.pupPage.evaluate(() => {
+          const socket = window.require?.("WAWebSocketModel")?.Socket;
+          const text = (document.body?.innerText || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 300);
+          const buttons = Array.from(document.querySelectorAll("button"))
+            .map((button) => button.innerText.trim())
+            .filter(Boolean)
+            .slice(0, 5);
+
+          return {
+            url: location.href,
+            title: document.title,
+            socket: socket ? socket.state : "NO_MODULE",
+            text,
+            buttons,
+          };
+        }),
+        5_000,
+        "diagnóstico de la página",
+      );
+
+      this.emit(
+        "log",
+        `Diagnóstico de WhatsApp Web: url=${info.url} title="${info.title}" ` +
+          `socket=${info.socket} texto="${info.text}"` +
+          (info.buttons.length ? ` botones=${JSON.stringify(info.buttons)}` : ""),
+        "warn",
+      );
+
+      if (
+        /update your browser|not supported|unsupported|actualizá|actualiza/i.test(
+          info.text,
+        )
+      ) {
+        this.emit("alert", {
+          message:
+            "WhatsApp Web indica que el navegador no es compatible. " +
+            "Probá configurar USER_AGENT con un Chrome actual o actualizar whatsapp-web.js.",
+          level: "error",
+          key: "browser_unsupported",
+        });
+      }
+
+      if (info.url.includes("/login") && info.socket === "NO_MODULE") {
+        this.emit("alert", {
+          message:
+            "WhatsApp Web está en /login/ y no expone WAWebSocketModel (regresión conocida de nov-2026). " +
+            "Abrí /qr en el navegador para escanear el código y vincular el dispositivo.",
+          level: "error",
+          key: "qr_login_page",
+        });
+      }
+    } catch (error) {
+      this.emit(
+        "log",
+        `No se pudo obtener el diagnóstico de la página: ${error.message}`,
+        "debug",
+      );
     }
   }
 
@@ -362,6 +490,8 @@ export class WhatsAppService extends EventEmitter {
       this.consecutiveFailures = 0;
       this.readyAt = Date.now();
       this.lastError = null;
+      this.qrImage = null;
+      this.qrCapturedAt = null;
       this.#setState(WA_STATE.READY);
       this.#hookBrowser(client);
       this.emit("log", "Cliente de WhatsApp conectado", "info");
@@ -512,6 +642,72 @@ export class WhatsAppService extends EventEmitter {
           // El proceso ya no existía.
         }
       }
+    }
+  }
+
+  #startQrCapture() {
+    if (this.qrCaptureTimer) return;
+
+    this.qrCaptureTimer = setInterval(() => {
+      void this.#capturePageQr();
+    }, this.qrCaptureIntervalMs);
+    this.qrCaptureTimer.unref?.();
+  }
+
+  /**
+   * WhatsApp Web renderiza el QR en un canvas de la pantalla de login. Cuando
+   * la librería no emite el evento `qr`, esta captura permite igualmente
+   * vincular el dispositivo a través de `GET /qr`.
+   */
+  async #capturePageQr() {
+    if (this.stopping || this.isReady || this.qrCaptureInFlight) return;
+
+    const page = this.client?.pupPage;
+    if (!page) return;
+
+    this.qrCaptureInFlight = true;
+    try {
+      const dataUrl = await withTimeout(
+        page.evaluate(() => {
+          const canvas = Array.from(document.querySelectorAll("canvas")).find(
+            (element) => element.width >= 150 && element.height >= 150,
+          );
+          if (!canvas) return null;
+          try {
+            return canvas.toDataURL("image/png");
+          } catch {
+            return null;
+          }
+        }),
+        5_000,
+        "captura de QR",
+      );
+
+      if (
+        typeof dataUrl === "string" &&
+        dataUrl.startsWith("data:image/png;base64,")
+      ) {
+        this.qrImage = dataUrl;
+        this.qrCapturedAt = Date.now();
+
+        if (this.qrCapturedAt - this.lastQrLogAt > 30_000) {
+          this.lastQrLogAt = this.qrCapturedAt;
+          this.emit(
+            "log",
+            "QR de vinculación disponible en GET /qr (se actualiza solo). " +
+              "Escanealo desde WhatsApp → Dispositivos vinculados.",
+            "warn",
+          );
+        }
+      }
+    } catch (error) {
+      this.emit(
+        "log",
+        `No se pudo capturar el QR de la página: ${error.message}`,
+        "debug",
+      );
+    } finally {
+      this.qrCaptureInFlight = false;
     }
   }
 
